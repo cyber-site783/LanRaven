@@ -7,6 +7,9 @@ __pycache__/
 lanraven-report.txt
 lanraven-report.json
 
+# LanRaven known devices (runtime state, not part of the repo)
+known_devices.json
+
 # OS / editor files
 .DS_Store
 Thumbs.db

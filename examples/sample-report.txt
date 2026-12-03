@@ -1,13 +1,13 @@
 LanRaven -- Own Network Scan Report
-Generated: 2026-12-03 11:55:43  [DEMO DATA]
-Tool: LanRaven v1.0.0 -- defensive, own network only
+Generated: 2026-12-03 12:18:59  [DEMO DATA]
+Tool: LanRaven v2.0.0 -- defensive, own network only
 
 Connected devices (5):
-  192.168.1.1      AA:BB:CC:DD:EE:01  router (gateway)  (Online)
-  192.168.1.5      08:00:27:78:4E:32  DESKTOP-7JABIAD  (Online)
-  192.168.1.10     DC:A6:32:11:22:33  raspberrypi  (Online)
-  192.168.1.20     B8:27:EB:44:55:66  Unknown device  (Online)
-  192.168.1.25     3C:5A:B4:77:88:99  android-phone  (Online)
+  192.168.1.1      AA:BB:CC:DD:EE:01  router (gateway)          (NEW)  OS: Network device (guess)
+  192.168.1.5      08:00:27:78:4E:32  DESKTOP-7JABIAD           (NEW)  OS: Windows (guess)
+  192.168.1.10     DC:A6:32:11:22:33  raspberrypi               (NEW)  OS: Raspberry Pi OS (guess)
+  192.168.1.20     B8:27:EB:44:55:66  Unknown device            (NEW)  OS: Raspberry Pi OS (guess)
+  192.168.1.25     3C:5A:B4:77:88:99  android-phone             (NEW)  OS: Android (guess)
 
 Firewall: ufw (demo) -- active
 Status: active

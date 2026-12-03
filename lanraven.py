@@ -10,6 +10,9 @@ network.
 
 What it does (all read-only unless you explicitly ask for a change):
   * Discover devices on the local network (IP, MAC, hostname/vendor)
+  * Flag devices never seen before as NEW (known_devices.json)
+  * Guess each device's OS (best-effort, always labelled a guess)
+  * Scan a selected device's common TCP ports (port + protocol + service)
   * Check the local machine firewall status (ufw / iptables)
   * Audit your OWN WiFi (SSID, encryption, WPS) and guide a handshake
     capture of your OWN access point only
@@ -50,7 +53,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 AUTHOR = "Muhammad Zohaib"
 
 # ---------------------------------------------------------------------------
@@ -58,11 +61,11 @@ AUTHOR = "Muhammad Zohaib"
 # ---------------------------------------------------------------------------
 
 DEMO_DEVICES = [
-    {"ip": "192.168.1.1", "mac": "AA:BB:CC:DD:EE:01", "hostname": "router (gateway)", "status": "Online"},
-    {"ip": "192.168.1.5", "mac": "08:00:27:78:4E:32", "hostname": "DESKTOP-7JABIAD", "status": "Online"},
-    {"ip": "192.168.1.10", "mac": "DC:A6:32:11:22:33", "hostname": "raspberrypi", "status": "Online"},
-    {"ip": "192.168.1.20", "mac": "B8:27:EB:44:55:66", "hostname": "Unknown device", "status": "Online"},
-    {"ip": "192.168.1.25", "mac": "3C:5A:B4:77:88:99", "hostname": "android-phone", "status": "Online"},
+    {"ip": "192.168.1.1", "mac": "AA:BB:CC:DD:EE:01", "hostname": "router (gateway)", "status": "Online", "os_guess": "Network device (guess)"},
+    {"ip": "192.168.1.5", "mac": "08:00:27:78:4E:32", "hostname": "DESKTOP-7JABIAD", "status": "Online", "os_guess": "Windows (guess)"},
+    {"ip": "192.168.1.10", "mac": "DC:A6:32:11:22:33", "hostname": "raspberrypi", "status": "Online", "os_guess": "Raspberry Pi OS (guess)"},
+    {"ip": "192.168.1.20", "mac": "B8:27:EB:44:55:66", "hostname": "Unknown device", "status": "Online", "os_guess": "Raspberry Pi OS (guess)"},
+    {"ip": "192.168.1.25", "mac": "3C:5A:B4:77:88:99", "hostname": "android-phone", "status": "Online", "os_guess": "Android (guess)"},
 ]
 
 DEMO_WIFI = [
@@ -86,6 +89,30 @@ DEMO_OWN_WIFI = {
     "channel": "6",
     "bssid": "AA:BB:CC:DD:EE:01",
     "wps": "not detected",
+}
+
+# Demo port-scan results (labelled demo wherever shown).
+# Keyed by demo device IP; the phone has no open ports.
+DEMO_PORTS = {
+    "192.168.1.1": [
+        {"port": 53, "protocol": "TCP", "service": "DNS", "state": "open"},
+        {"port": 80, "protocol": "TCP", "service": "HTTP", "state": "open"},
+        {"port": 443, "protocol": "TCP", "service": "HTTPS", "state": "open"},
+    ],
+    "192.168.1.5": [
+        {"port": 135, "protocol": "TCP", "service": "MS RPC", "state": "open"},
+        {"port": 139, "protocol": "TCP", "service": "NetBIOS", "state": "open"},
+        {"port": 445, "protocol": "TCP", "service": "SMB", "state": "open"},
+        {"port": 3389, "protocol": "TCP", "service": "RDP", "state": "open"},
+    ],
+    "192.168.1.10": [
+        {"port": 22, "protocol": "TCP", "service": "SSH", "state": "open"},
+        {"port": 80, "protocol": "TCP", "service": "HTTP", "state": "open"},
+    ],
+    "192.168.1.20": [
+        {"port": 22, "protocol": "TCP", "service": "SSH", "state": "open"},
+    ],
+    "192.168.1.25": [],
 }
 
 # A small built-in OUI table (first 3 bytes of a MAC -> vendor).
@@ -252,6 +279,146 @@ def run_cmd(argv, timeout=10):
 
 
 # ---------------------------------------------------------------------------
+# v2: per-device port scan, OS guess, new-device flagging
+# ---------------------------------------------------------------------------
+
+# Common TCP ports scanned for a selected device (port, likely service).
+COMMON_PORTS = [
+    (21, "FTP"), (22, "SSH"), (23, "Telnet"), (25, "SMTP"), (53, "DNS"),
+    (80, "HTTP"), (110, "POP3"), (135, "MS RPC"), (139, "NetBIOS"),
+    (143, "IMAP"), (443, "HTTPS"), (445, "SMB"), (993, "IMAPS"),
+    (995, "POP3S"), (1723, "PPTP"), (3306, "MySQL"), (3389, "RDP"),
+    (5432, "PostgreSQL"), (5900, "VNC"), (8080, "HTTP-Alt"),
+]
+
+
+def scan_tcp_ports(ip, ports=None, timeout=0.8):
+    """Connect-scan common TCP ports on one host (your own network only).
+
+    Returns a sorted list of {port, protocol, service, state} for the
+    ports that answered. A port that does not answer is simply not
+    listed -- this is a plain TCP connect scan, no packet crafting.
+    """
+    targets = list(ports) if ports else list(COMMON_PORTS)
+
+    def check(item):
+        port, service = item
+        try:
+            with socket.create_connection((ip, port), timeout=timeout):
+                return {"port": port, "protocol": "TCP", "service": service, "state": "open"}
+        except OSError:
+            return None
+
+    results = []
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        for res in pool.map(check, targets):
+            if res:
+                results.append(res)
+    return sorted(results, key=lambda r: r["port"])
+
+
+def ping_ttl(ip, timeout=1):
+    """Return the TTL from one ICMP echo reply, or None if no reply."""
+    if platform.system() == "Windows":
+        argv = ["ping", "-n", "1", "-w", str(timeout * 1000), ip]
+    else:
+        argv = ["ping", "-c", "1", "-W", str(timeout), ip]
+    code, out, _err = run_cmd(argv, timeout=timeout + 2)
+    if code != 0 or not out:
+        return None
+    m = re.search(r"ttl[= ](\d+)", out, re.IGNORECASE)
+    return int(m.group(1)) if m else None
+
+
+def guess_os(mac, ttl):
+    """Best-effort OS guess from MAC vendor + ping TTL.
+
+    TTL defaults on a LAN (one hop): Windows 128, Linux/macOS/Android
+    64, network gear 255. The result is ALWAYS labelled a guess -- it
+    is a hint, never a certainty.
+    """
+    vendor = vendor_hint(mac)
+    if ttl is not None:
+        if ttl >= 250:
+            return "Network device (guess)"
+        if ttl >= 120:
+            return "Windows (guess)"
+        if ttl >= 60:
+            if "Raspberry Pi" in vendor:
+                return "Raspberry Pi OS (guess)"
+            if "Apple" in vendor:
+                return "macOS / iOS (guess)"
+            if "Google" in vendor:
+                return "Android / ChromeOS (guess)"
+            return "Linux / Unix (guess)"
+    if "Raspberry Pi" in vendor:
+        return "Raspberry Pi OS (guess)"
+    if "Apple" in vendor:
+        return "macOS / iOS (guess)"
+    if "Google" in vendor:
+        return "Android / ChromeOS (guess)"
+    if any(v in vendor for v in ("VirtualBox", "VMware", "QEMU", "Hyper-V", "Xen")):
+        return "Virtual machine (guess)"
+    return "Unknown"
+
+
+def known_devices_path():
+    """Local file beside the tool that remembers seen MAC addresses."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "known_devices.json")
+
+
+def load_known_devices(path=None):
+    """Set of MAC addresses seen on earlier scans (empty on first run)."""
+    path = path or known_devices_path()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        macs = data.get("macs", []) if isinstance(data, dict) else []
+        return {m.upper() for m in macs if isinstance(m, str)}
+    except (OSError, ValueError):
+        return set()
+
+
+def save_known_devices(macs, path=None):
+    """Remember the given MAC addresses. Returns False if the file cannot be written."""
+    path = path or known_devices_path()
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"tool": "LanRaven", "macs": sorted(macs),
+                       "updated": now_stamp()}, fh, indent=2)
+        return True
+    except OSError:
+        return False
+
+
+def flag_new_devices(devices, known=None, path=None):
+    """Mark devices never seen before as NEW (Status column shows NEW).
+
+    Devices with no real MAC address are never flagged. Call once per
+    scan; afterwards every seen MAC is remembered, so the next scan
+    only flags devices that are genuinely new. Returns the list of
+    newly seen MAC addresses.
+    """
+    known = set(known) if known is not None else load_known_devices(path)
+    newly = []
+    for dev in devices:
+        mac = (dev.get("mac") or "").upper()
+        if not mac or mac == "--":
+            dev["new"] = False
+            continue
+        if mac in known:
+            dev["new"] = False
+            dev["status"] = "Online"
+        else:
+            dev["new"] = True
+            dev["status"] = "NEW"
+            newly.append(mac)
+            known.add(mac)
+    save_known_devices(known, path)
+    return newly
+
+
+# ---------------------------------------------------------------------------
 # Local network discovery
 # ---------------------------------------------------------------------------
 
@@ -366,6 +533,12 @@ def discover_devices(progress=None, demo=False):
             dev["hostname"] = reverse_lookup(dev["ip"]) or vendor_hint(dev["mac"])
         if not dev["mac"]:
             dev["mac"] = "--"
+    # Best-effort OS guess from ping TTL + MAC vendor (labelled a guess).
+    if devices:
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            ttls = list(pool.map(lambda d: ping_ttl(d["ip"]), devices))
+        for dev, ttl in zip(devices, ttls):
+            dev["os_guess"] = guess_os(dev["mac"], ttl)
     _own, _c, gw = get_gateway()
     devices.sort(key=lambda d: (d["ip"] != gw, ipaddress.ip_address(d["ip"])))
     return devices
@@ -507,7 +680,7 @@ def check_router_and_internet(demo=False):
 # Report
 # ---------------------------------------------------------------------------
 
-def build_report(devices, firewall, wifi, router_text, demo=False):
+def build_report(devices, firewall, wifi, router_text, demo=False, port_scans=None):
     """Build (text_report, json_dict) for the current results."""
     stamp = now_stamp()
     lines = []
@@ -517,7 +690,18 @@ def build_report(devices, firewall, wifi, router_text, demo=False):
     lines.append("")
     lines.append("Connected devices (%d):" % len(devices))
     for d in devices:
-        lines.append("  %-15s  %-17s  %s  (%s)" % (d["ip"], d["mac"], d["hostname"], d["status"]))
+        lines.append("  %-15s  %-17s  %-24s  (%s)  OS: %s" % (
+            d["ip"], d["mac"], d["hostname"], d["status"], d.get("os_guess", "Unknown")))
+    if port_scans:
+        lines.append("")
+        lines.append("Port scans (common TCP ports):")
+        for ip in sorted(port_scans):
+            ports = port_scans[ip]
+            if ports:
+                lines.append("  %s: %s" % (ip, ", ".join(
+                    "%d/%s (%s)" % (p["port"], p["protocol"].lower(), p["service"]) for p in ports)))
+            else:
+                lines.append("  %s: no open ports found" % ip)
     lines.append("")
     lines.append("Firewall: %s -- %s" % (firewall.get("tool", "?"), firewall.get("status", "?")))
     lines.append(firewall.get("detail", ""))
@@ -533,6 +717,7 @@ def build_report(devices, firewall, wifi, router_text, demo=False):
         "generated": stamp,
         "demo": demo,
         "devices": devices,
+        "port_scans": port_scans or {},
         "firewall": firewall,
         "own_wifi": wifi,
         "router_check": router_text,
@@ -570,12 +755,13 @@ class LanRavenGUI:
         self.firewall = {}
         self.wifi = {}
         self.router_text = ""
+        self.port_scans = {}
         self._queue = queue.Queue()
         self._scan_thread = None
         self._capture_stop = threading.Event()
         root.title("LanRaven -- Own Network Scanner")
         root.configure(bg=BG)
-        root.geometry("900x680")
+        root.geometry("1020x680")
         self._build_widgets()
         if demo:
             self._load_demo()
@@ -597,6 +783,8 @@ class LanRavenGUI:
         tk.Button(bar, text="Scan Network", command=self.start_scan,
                   bg=GREEN, fg="#000000", font=("TkDefaultFont", 10, "bold"),
                   activebackground=GREEN).pack(side="right", padx=(6, 0))
+        tk.Button(bar, text="Rescan", command=self.start_scan,
+                  bg=PANEL, fg=FG, activebackground=PANEL).pack(side="right", padx=(6, 0))
         tk.Button(bar, text="Save Report", command=self.save_report,
                   bg=PANEL, fg=FG, activebackground=PANEL).pack(side="right")
 
@@ -605,11 +793,12 @@ class LanRavenGUI:
                  fg=FG, bg=BG, anchor="w").pack(fill="x", padx=12, pady=(8, 2))
         table_frame = tk.Frame(self.root, bg=BG)
         table_frame.pack(fill="both", expand=True, padx=12)
-        cols = ("ip", "mac", "hostname", "status")
+        cols = ("ip", "mac", "hostname", "status", "os")
         self.tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=10)
-        for col, heading, width in (("ip", "IP", 140), ("mac", "MAC", 170),
-                                    ("hostname", "Hostname / Vendor", 260),
-                                    ("status", "Status", 90)):
+        for col, heading, width in (("ip", "IP", 130), ("mac", "MAC", 160),
+                                    ("hostname", "Hostname / Vendor", 250),
+                                    ("status", "Status", 80),
+                                    ("os", "OS (guess)", 180)):
             self.tree.heading(col, text=heading)
             self.tree.column(col, width=width)
         scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
@@ -627,6 +816,8 @@ class LanRavenGUI:
         tk.Button(opts, text="Check My WiFi Hashes", command=self.show_wifi_hashes,
                   bg=PANEL, fg=FG, activebackground=PANEL).pack(side="left", padx=6)
         tk.Button(opts, text="Block Device", command=self.block_device,
+                  bg=PANEL, fg=FG, activebackground=PANEL).pack(side="left", padx=6)
+        tk.Button(opts, text="Scan Ports", command=self.scan_ports,
                   bg=PANEL, fg=FG, activebackground=PANEL).pack(side="left", padx=6)
         tk.Button(opts, text="Scan Nearby WiFi", command=self.show_nearby_wifi,
                   bg=PANEL, fg=FG, activebackground=PANEL).pack(side="left", padx=6)
@@ -656,6 +847,8 @@ class LanRavenGUI:
                 kind, payload = self._queue.get_nowait()
                 if kind == "devices":
                     self._fill_table(payload)
+                elif kind == "ports":
+                    self._show_port_results(payload[0], payload[1])
                 elif kind == "status":
                     self.status_var.set(payload)
                 elif kind == "done":
@@ -666,10 +859,17 @@ class LanRavenGUI:
 
     def _fill_table(self, devices):
         self.devices = devices
+        # Devices never seen before show NEW in the Status column, and
+        # every seen MAC is remembered for the next scan.
+        newly = flag_new_devices(devices)
         for row in self.tree.get_children():
             self.tree.delete(row)
         for d in devices:
-            self.tree.insert("", "end", values=(d["ip"], d["mac"], d["hostname"], d["status"]))
+            self.tree.insert("", "end", values=(d["ip"], d["mac"], d["hostname"],
+                                                d["status"], d.get("os_guess", "Unknown")))
+        if newly:
+            self._print("NEW device(s) spotted (never seen before): %s" % ", ".join(newly))
+            self._print("Check them -- if you do not recognise one, select it and use Block Device.")
 
     def _load_demo(self):
         own_ip, _cidr, network = get_local_subnet()
@@ -767,6 +967,44 @@ class LanRavenGUI:
         self._print(self.router_text)
         self.status_var.set("Router & internet check done.")
 
+    def scan_ports(self):
+        """Scan the selected device's common TCP ports (threaded)."""
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("LanRaven", "Select a device in the table first.")
+            return
+        values = self.tree.item(sel[0], "values")
+        ip = values[0]
+        self._clear_output()
+        self._print("== Port Scan: %s ==" % ip)
+        if self.demo:
+            ports = [dict(p) for p in DEMO_PORTS.get(ip, [])]
+            self._show_port_results(ip, ports, demo=True)
+            return
+        self._print("Scanning %d common TCP ports... (a few seconds)" % len(COMMON_PORTS))
+        self.status_var.set("Scanning ports on %s ..." % ip)
+
+        def worker():
+            ports = scan_tcp_ports(ip)
+            self._queue.put(("ports", (ip, ports)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_port_results(self, ip, ports, demo=False):
+        """Print port-scan results (port + protocol + service) and remember them."""
+        self.port_scans[ip] = ports
+        label = "  [DEMO DATA]" if demo else ""
+        if not ports:
+            self._print("No open ports found on %s (common TCP ports scanned).%s" % (ip, label))
+            self.status_var.set("Port scan done -- no open ports on %s." % ip)
+            return
+        self._print("Open ports on %s:%s" % (ip, label))
+        for p in ports:
+            self._print("  %d/%s  open  %s" % (p["port"], p["protocol"].lower(), p["service"]))
+        self._print("")
+        self._print("%d open port(s) found. (TCP connect scan of common ports.)" % len(ports))
+        self.status_var.set("Port scan done -- %d open port(s) on %s." % (len(ports), ip))
+
     def block_device(self):
         sel = self.tree.selection()
         if not sel:
@@ -833,7 +1071,8 @@ class LanRavenGUI:
         if not path:
             return
         text, data = build_report(self.devices, self.firewall, self.wifi,
-                                  self.router_text, demo=self.demo)
+                                  self.router_text, demo=self.demo,
+                                  port_scans=self.port_scans)
         try:
             if path.endswith(".json"):
                 with open(path, "w", encoding="utf-8") as fh:
@@ -852,6 +1091,11 @@ class LanRavenGUI:
 # ---------------------------------------------------------------------------
 
 def headless_scan(demo=False):
+    # Say so plainly: this mode never opens a window, so nobody mistakes
+    # the text output for a broken GUI. Printed to stderr so the saved
+    # report (stdout) stays clean.
+    print("Headless mode — no GUI window will open. Run without --demo to open the GUI.",
+          file=sys.stderr)
     own_ip, _cidr, network = get_local_subnet()
     if demo:
         devices = [dict(d) for d in DEMO_DEVICES]
@@ -862,12 +1106,36 @@ def headless_scan(demo=False):
             return 1
         print("Scanning %s ..." % network)
         devices = discover_devices()
+    newly = flag_new_devices(devices)
+    if newly:
+        # To stderr, like the headless-mode notice, so the saved report
+        # (stdout) stays clean -- the report itself still shows (NEW).
+        print("NEW device(s) spotted (never seen before): %s" % ", ".join(newly),
+              file=sys.stderr)
     fw = check_firewall(demo=demo)
     wifi = get_own_wifi(demo=demo)
     router_text = check_router_and_internet(demo=demo)
     text, _data = build_report(devices, fw, wifi, router_text, demo=demo)
     print(text)
     return 0
+
+
+def _print_no_display(detail=""):
+    """Explain plainly why no GUI window can open (no X display).
+
+    This is the failure a beginner hits when running LanRaven over plain
+    SSH or from a text console: Tk() raises TclError and the bare
+    traceback says nothing useful. Print the cause and the fix instead.
+    """
+    if detail:
+        print("LanRaven cannot open its GUI: %s" % detail, file=sys.stderr)
+    else:
+        print("LanRaven cannot open its GUI: no display found.", file=sys.stderr)
+    print("There is no graphical display in this terminal (no $DISPLAY).", file=sys.stderr)
+    print("Run LanRaven from a terminal INSIDE the Kali desktop,", file=sys.stderr)
+    print("not over plain SSH or from a text console.", file=sys.stderr)
+    print("If you must use SSH, connect with X forwarding:  ssh -X user@host", file=sys.stderr)
+    print("Then run:  python3 lanraven.py", file=sys.stderr)
 
 
 def main(argv=None):
@@ -884,10 +1152,24 @@ def main(argv=None):
     if args.headless:
         return headless_scan(demo=args.demo)
     if not TK_AVAILABLE:
-        print("Error: tkinter is not available. Install it with: sudo apt install python3-tk -y",
-              file=sys.stderr)
+        print("LanRaven cannot open its GUI: tkinter is not installed.", file=sys.stderr)
+        print("Fix it with this command, then run LanRaven again:", file=sys.stderr)
+        print("    sudo apt install python3-tk -y", file=sys.stderr)
+        print("Then open the GUI with:  python3 lanraven.py", file=sys.stderr)
         return 2
-    root = tk.Tk()
+    # No X display at all (SSH without forwarding, text console, container):
+    # fail loudly with guidance instead of a bare TclError traceback.
+    # Wayland sessions set WAYLAND_DISPLAY; macOS/Windows do not use DISPLAY.
+    if platform.system() == "Linux" and not os.environ.get("DISPLAY") \
+            and not os.environ.get("WAYLAND_DISPLAY"):
+        _print_no_display()
+        return 2
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        # DISPLAY set but unusable (wrong display, no X authority, ...).
+        _print_no_display(str(exc))
+        return 2
     LanRavenGUI(root, demo=args.demo)
     root.mainloop()
     return 0
