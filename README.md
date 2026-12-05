@@ -40,7 +40,7 @@ The window is laid out exactly as designed:
 
 | Feature | What it shows |
 |---|---|
-| Scan Network | Devices on your local network (ARP table + ping sweep of your /24), with IP, MAC, hostname/vendor guess and status |
+| Scan Network | Devices on your local network (ARP table + ping sweep + ARP probe of your /24 — see "Why a phone may not appear" below), with IP, MAC, hostname/vendor guess and status |
 | Rescan | Re-run discovery without restarting the tool |
 | New-device flagging | Devices never seen before show **NEW** in the Status column (see below) |
 | OS guess | Best-effort OS guess per device (MAC vendor + ping TTL), always labelled "(guess)" |
@@ -51,6 +51,49 @@ The window is laid out exactly as designed:
 | Scan Nearby WiFi | Nearby SSIDs with signal, channel and encryption — view only |
 | Check Router & Internet | Gateway reachability, internet check, DNS check |
 | Save Report | Save the results as a text or JSON report (devices, OS guesses, NEW flags and port scans included) |
+
+## What's new in v2.1.0 — phones that ignore ping are now found
+
+**The problem (fixed):** a phone can be on your WiFi with working
+internet and still not appear in the scan. Android and iPhone often
+ignore ICMP ping — especially with the screen off or WiFi power-saving
+on — so a ping-only sweep misses them completely.
+
+**The fix — the scan now asks for MAC addresses directly (ARP):**
+a phone *must* answer ARP requests to stay on WiFi at all, even while
+it ignores ping. So the scan now runs four passes:
+
+1. **ARP table** — neighbours this machine already knows about.
+2. **Ping sweep** — threaded ICMP echo over the whole /24 (as before).
+3. **UDP-ARP probe (new, the pass that finds the phones)** — one empty
+   UDP datagram (port 9) per host not found yet. Sending any IP packet
+   to a local host makes the kernel ask for its MAC via ARP first;
+   the phone answers ARP, and the ARP table is re-read, so the phone
+   shows up with its real MAC. Needs no extra tool, no root, and no
+   open ports on the phone; works on Windows and Linux.
+4. **arping sweep (new, second opinion)** — only when pass 3 found
+   nothing new and the `arping` command is available: asks each
+   still-missing host directly for its MAC. On Kali, install it with
+   `sudo apt install iputils-arping -y` (it usually needs root/sudo).
+   Skipped silently when missing or not permitted.
+
+A TCP connect sweep was considered and left out on purpose: phones
+listen on no TCP ports, and a sleeping phone usually does not answer
+TCP either, so it would add scan time and network noise without
+finding phones ARP misses. The per-device port scan ([Scan Ports]
+button) still exists for probing a device once it is found.
+
+**Also fixed in v2.1.0:** Windows `arp -a` prints hyphenated MACs
+(`aa-bb-cc-dd-ee-01`) — the ARP parser only understood colons, so on
+Windows the ARP table parsed to nothing. Both formats are now
+accepted and normalised to colons.
+
+**One honest limit:** a phone found only by ARP has no ping TTL, so
+its OS guess comes from the MAC vendor hint alone (e.g. a Google MAC
+suggests Android) instead of TTL + vendor. The guess is still
+labelled "(guess)" as always.
+
+Run the checks any time with: `python3 -m unittest test_lanraven -v`
 
 ## New-device flagging (how it works)
 
@@ -175,6 +218,22 @@ labelled "DEMO DATA" wherever it appears.
   `python3 lanraven.py`.
 - **"No usable local network found"** — connect to your WiFi/LAN first,
   then click Scan Network again.
+- **"My phone does not appear in the scan"** — fixed in v2.1.0 (see
+  above): the scan now finds phones via ARP even when they ignore
+  ping. If a phone is still missing, check these first:
+  1. **Same WiFi?** Phone and laptop must be on the same WiFi network
+     name — a phone on mobile data or a guest WiFi is on a different
+     network and cannot appear.
+  2. **Same address range?** The window shows the scanned subnet
+     (e.g. `Subnet: 192.168.1.0/24`). The phone's IP (phone Settings →
+     WiFi → network details) must start with the same first three
+     numbers.
+  3. **Wake the phone up** — screen on, open any app (browser,
+     YouTube), then click **Rescan**. A phone in deep sleep can be
+     slow to answer even ARP.
+  4. **Optional extra pass (Kali/Linux):** `sudo apt install
+     iputils-arping -y`, then Rescan. If it still does not appear,
+     the phone is not on this network at all.
 - **"No firewall tool found"** — install ufw (`sudo apt install ufw -y`)
   or read the rules with `sudo iptables -S INPUT`.
 - **"No networks found" (WiFi scan)** — no WiFi tool was found; on Kali

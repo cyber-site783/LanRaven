@@ -9,7 +9,10 @@ your own WiFi, and helps you block an unknown device from your own
 network.
 
 What it does (all read-only unless you explicitly ask for a change):
-  * Discover devices on the local network (IP, MAC, hostname/vendor)
+  * Discover devices on the local network (IP, MAC, hostname/vendor).
+    Phones that ignore ping are still found: the scan asks the network
+    for their MAC address directly (ARP), which a phone must answer to
+    stay on WiFi at all -- see discover_devices() for the passes used.
   * Flag devices never seen before as NEW (known_devices.json)
   * Guess each device's OS (best-effort, always labelled a guess)
   * Scan a selected device's common TCP ports (port + protocol + service)
@@ -53,7 +56,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 AUTHOR = "Muhammad Zohaib"
 
 # ---------------------------------------------------------------------------
@@ -176,6 +179,8 @@ def parse_arp_table(text):
 
     Incomplete entries (flag 0x0 in /proc/net/arp, or '(incomplete)' in
     arp -a) are skipped -- they have no resolved MAC address.
+    Windows `arp -a` prints hyphenated MACs (aa-bb-cc-dd-ee-01); those
+    are accepted and normalised to colons.
     """
     devices = []
     for line in text.splitlines():
@@ -190,10 +195,15 @@ def parse_arp_table(text):
         if (len(fields) >= 6 and re.match(r"\d+\.\d+\.\d+\.\d+$", fields[0])
                 and fields[1].startswith("0x") and fields[2] == "0x0"):
             continue
-        m = re.search(r"(\d+\.\d+\.\d+\.\d+).*?([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})", line)
+        # Windows `arp -a` prints MACs with hyphens (aa-bb-cc-dd-ee-01);
+        # /proc/net/arp and Linux `arp -a` use colons. Accept both
+        # and normalise to colons, so the ARP passes work on Windows
+        # too -- without this, the ARP table parses to nothing there
+        # and the ARP-based passes cannot harvest any MAC address.
+        m = re.search(r"(\d+\.\d+\.\d+\.\d+).*?([0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5})", line)
         if not m:
             continue
-        devices.append({"ip": m.group(1), "mac": m.group(2).upper()})
+        devices.append({"ip": m.group(1), "mac": m.group(2).upper().replace("-", ":")})
     return devices
 
 
@@ -425,8 +435,9 @@ def flag_new_devices(devices, known=None, path=None):
 def get_local_subnet():
     """Detect the local IPv4 address and its /24 network.
 
-    Returns (own_ip, cidr, network_str) or (None, None, None) when no
-    usable interface exists.
+    Returns (own_ip, cidr, network_str, iface) or (None, None, None,
+    None) when no usable interface exists. The interface name is
+    returned because the arping pass needs it (arping -I <iface>).
     """
     code, out, _err = run_cmd(["ip", "addr"], timeout=5)
     if code == 0 and out:
@@ -437,16 +448,16 @@ def get_local_subnet():
                 continue
             if net.prefixlen >= 30:
                 continue  # point-to-point link, not a LAN
-            return iface["ip"], iface["cidr"], str(net)
+            return iface["ip"], iface["cidr"], str(net), iface["iface"]
     # Fallback: hostname resolution (often 127.0.0.1 in containers -- reject it).
     try:
         ip = socket.gethostbyname(socket.gethostname())
         if ip and not ip.startswith("127."):
             net = ipaddress.ip_network(ip + "/24", strict=False)
-            return ip, 24, str(net)
+            return ip, 24, str(net), ""
     except (socket.gaierror, ValueError):
         pass
-    return None, None, None
+    return None, None, None, None
 
 
 def ping_host(ip, timeout=1):
@@ -489,17 +500,111 @@ def get_arp_devices():
     return []
 
 
+def parse_arping_output(text):
+    """Parse `arping` output into a list of {ip, mac} dicts.
+
+    iputils arping prints one line per reply, for example:
+        Unicast reply from 192.168.1.10 [DC:A6:32:11:22:33]  0.823ms
+    Older versions print "Broadcast reply from ...". The header line
+    ("ARPING 192.168.1.10 from ...") and the summary lines carry no
+    reply, so they are ignored. A host that does not answer produces
+    no reply line at all.
+    """
+    devices = []
+    for line in text.splitlines():
+        m = re.search(
+            r"reply from\s+(\d+\.\d+\.\d+\.\d+)\s+\[([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})\]",
+            line)
+        if m:
+            devices.append({"ip": m.group(1), "mac": m.group(2).upper()})
+    return devices
+
+
+def arping_host(ip, iface="", timeout=1):
+    """Ask one host directly for its MAC address with `arping`.
+
+    Returns {"ip": ..., "mac": ...} when the host answers, else None.
+    Phones answer ARP requests even when they ignore ping, because a
+    device must answer ARP to stay reachable on WiFi at all.
+
+    Returns None (never raises) when arping is not installed, when the
+    user has no permission to send ARP requests (arping needs raw
+    socket access, so on Linux it usually needs root/sudo), or when
+    the host simply does not answer. The caller treats None as
+    "not found by this pass" and moves on.
+    """
+    argv = ["arping", "-c", "1", "-w", str(timeout)]
+    if iface:
+        argv += ["-I", iface]
+    argv.append(ip)
+    code, out, _err = run_cmd(argv, timeout=timeout + 2)
+    if code != 0 or not out:
+        return None
+    found = parse_arping_output(out)
+    return found[0] if found else None
+
+
+def udp_arp_probe(hosts, wait=2.0):
+    """Nudge the kernel to resolve every host's MAC address (ARP).
+
+    Sends one empty UDP datagram (port 9, discard) to each host. The
+    datagram itself needs no reply -- sending any IP packet to a host
+    on the local network makes the kernel ask "who has this IP?" via
+    ARP first, and a phone answers ARP even when it ignores ping
+    (ARP is handled at the link layer, below IP, and the phone must
+    answer it to keep its WiFi connection working). After the wait,
+    the caller re-reads the ARP table, where every live host now has
+    an entry with its real MAC address.
+
+    This needs no extra tool, no root and no open ports on the phone:
+    plain stdlib sockets, on Windows and Linux alike. It is a normal
+    outbound packet -- no packet crafting, no injection, nothing is
+    sent to the phone beyond that one datagram, and the phone is never
+    asked to do anything but answer ARP, which it does anyway.
+    """
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError:
+        return
+    try:
+        for host in hosts:
+            try:
+                sock.sendto(b"", (host, 9))
+            except OSError:
+                continue  # one unreachable host must not stop the sweep
+    finally:
+        sock.close()
+    time.sleep(wait)  # let ARP requests go out and replies land
+
+
 def discover_devices(progress=None, demo=False):
     """Discover devices on the local network.
 
-    Combines the ARP table with a threaded ping sweep of the local /24.
+    Four passes, all read-only and all on your own /24 only:
+      1. ARP table -- neighbours this machine already knows about.
+      2. Ping sweep -- threaded ICMP echo over the whole /24.
+      3. UDP-ARP probe -- one empty UDP datagram per host not yet
+         found, then the ARP table is re-read. Sending the datagram
+         makes the kernel ask for the host's MAC via ARP, and phones
+         answer ARP even when they ignore ping (see udp_arp_probe).
+         This is the pass that finds the phones.
+      4. arping sweep -- only when pass 3 found nothing new and the
+         `arping` command is available: asks each still-missing host
+         directly for its MAC. Skipped silently when arping is not
+         installed or not permitted (it needs raw-socket access).
+    A short TCP connect sweep was considered and left out on purpose:
+    phones listen on no TCP ports, and a sleeping phone usually does
+    not answer TCP either, so it would add scan time and network
+    noise without finding phones ARP misses. The per-device port scan
+    ([Scan Ports] button) still exists for probing a found device.
+
     progress(ip) is called for each host that answers. Returns a list of
     {ip, mac, hostname, status} dicts, gateway first. In demo mode the
     built-in sample list is returned instead.
     """
     if demo:
         return [dict(d) for d in DEMO_DEVICES]
-    own_ip, _cidr, network = get_local_subnet()
+    own_ip, _cidr, network, iface = get_local_subnet()
     if network is None:
         return []
     net = ipaddress.ip_network(network)
@@ -521,14 +626,45 @@ def discover_devices(progress=None, demo=False):
                 found[host] = {"ip": host, "mac": "", "hostname": "", "status": "Online"}
             if alive and progress:
                 progress(host)
+    # Pass 3 -- UDP-ARP probe: the pass that finds phones which ignore
+    # ping. Only hosts not found yet are probed, then the ARP table is
+    # re-read -- every live host now has an entry with its real MAC.
+    missing = [h for h in hosts if h not in found]
+    if missing:
+        before = len(found)
+        udp_arp_probe(missing)
+        for dev in get_arp_devices():
+            if dev["ip"] not in found:
+                found[dev["ip"]] = {"ip": dev["ip"], "mac": dev["mac"],
+                                    "hostname": "", "status": "Online"}
+                if progress:
+                    progress(dev["ip"])
+        # Pass 4 -- arping sweep, only as a second opinion: when the
+        # UDP-ARP probe found nothing new, either the network is empty
+        # or UDP is blocked on this machine, so ask the still-missing
+        # hosts directly for their MAC. Silent no-op when arping is
+        # missing or not permitted.
+        if len(found) == before:
+            still_missing = [h for h in hosts if h not in found]
+            if still_missing and shutil.which("arping"):
+                with ThreadPoolExecutor(max_workers=64) as pool:
+                    for res in pool.map(lambda h: arping_host(h, iface), still_missing):
+                        if res and res["ip"] not in found:
+                            found[res["ip"]] = {"ip": res["ip"], "mac": res["mac"],
+                                                "hostname": "", "status": "Online"}
+                            if progress:
+                                progress(res["ip"])
     devices = list(found.values())
+    if any(not dev["mac"] for dev in devices):
+        # One more ARP pass after the sweep -- the sweep populates it.
+        # A short settle first: a slow ARP reply can land a moment
+        # after the probe, and this is the last chance to catch it.
+        time.sleep(1)
+        arp_now = {d["ip"]: d["mac"] for d in get_arp_devices()}
+        for dev in devices:
+            if not dev["mac"] and dev["ip"] in arp_now:
+                dev["mac"] = arp_now[dev["ip"]]
     for dev in devices:
-        if not dev["mac"]:
-            # One more ARP pass after the sweep -- the sweep populates it.
-            for arp_dev in get_arp_devices():
-                if arp_dev["ip"] == dev["ip"]:
-                    dev["mac"] = arp_dev["mac"]
-                    break
         if not dev["hostname"]:
             dev["hostname"] = reverse_lookup(dev["ip"]) or vendor_hint(dev["mac"])
         if not dev["mac"]:
@@ -872,7 +1008,7 @@ class LanRavenGUI:
             self._print("Check them -- if you do not recognise one, select it and use Block Device.")
 
     def _load_demo(self):
-        own_ip, _cidr, network = get_local_subnet()
+        own_ip, _cidr, network, _iface = get_local_subnet()
         self.subnet_var.set("Subnet: %s  [DEMO DATA]" % (network or "192.168.1.0/24"))
         self._fill_table([dict(d) for d in DEMO_DEVICES])
         self.firewall = dict(DEMO_FIREWALL)
@@ -886,9 +1022,9 @@ class LanRavenGUI:
             messagebox.showinfo("LanRaven", "A scan is already running.")
             return
         self._clear_output()
-        self._print("Scanning your own network... (ARP table + ping sweep)")
+        self._print("Scanning your own network... (ARP table + ping sweep + ARP probe)")
         self.status_var.set("Scanning...")
-        own_ip, _cidr, network = get_local_subnet()
+        own_ip, _cidr, network, _iface = get_local_subnet()
         if self.demo:
             self._load_demo()
             self._print("Demo scan complete -- %d demo devices shown." % len(DEMO_DEVICES))
@@ -1096,7 +1232,7 @@ def headless_scan(demo=False):
     # report (stdout) stays clean.
     print("Headless mode — no GUI window will open. Run without --demo to open the GUI.",
           file=sys.stderr)
-    own_ip, _cidr, network = get_local_subnet()
+    own_ip, _cidr, network, _iface = get_local_subnet()
     if demo:
         devices = [dict(d) for d in DEMO_DEVICES]
         network = network or "192.168.1.0/24"
